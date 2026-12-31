@@ -2,124 +2,131 @@ package last
 
 import (
 	"errors"
-	"fmt"
-	"os/exec"
-	"strconv"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strings"
 )
 
-// Printed after copying, and skipped when looking for output so a second run copies the same thing.
-const CopiedMessage = "copied the last output"
-
-const endOfLineMark = "\u2060"
+const (
+	endOfLineMark = "\u2060"
+	commandMark   = "\u2064"
+)
 
 var (
-	errNoTmux   = errors.New("needs to run inside tmux")
-	errNoMarks  = errors.New("no earlier command found, is the zsh hook loaded?")
+	errNoSource = errors.New("run inside tmux, kitty, or a shell started with `axo shell`")
+	errNoMarks  = errors.New("no earlier command found, is the shell hook loaded? see `axo doctor`")
 	errNoOutput = errors.New("the last command printed nothing")
 )
 
-func Output(pane string) (string, error) {
-	if pane == "" {
-		return "", errNoTmux
+type Block struct {
+	Command string `json:"command"`
+	Output  string `json:"output"`
+}
+
+// Blocks returns earlier commands, newest first.
+type Source interface {
+	Name() string
+	Blocks(limit int) ([]Block, error)
+}
+
+func Detect() (Source, error) {
+	if path := os.Getenv("AXO_LOG"); path != "" {
+		return logSource{path}, nil
 	}
-	for back := 0; ; back++ {
-		text, err := read(pane, back)
-		if err != nil || text != CopiedMessage {
-			return text, err
+	if pane := os.Getenv("TMUX_PANE"); pane != "" {
+		return tmuxSource{pane}, nil
+	}
+	if os.Getenv("KITTY_WINDOW_ID") != "" {
+		return kittySource{}, nil
+	}
+	return nil, errNoSource
+}
+
+// A run of `axo last` that only reported something is skipped, so repeating it copies the same thing.
+func isOwnRun(block Block) bool {
+	fields := strings.Fields(block.Command)
+	if len(fields) < 2 || filepath.Base(fields[0]) != "axo" || fields[1] != "last" {
+		return false
+	}
+	for _, prefix := range []string{"copied ", "hid ", "axo: "} {
+		if strings.HasPrefix(block.Output, prefix) {
+			return true
 		}
 	}
+	return block.Output == ""
 }
 
-func read(pane string, back int) (string, error) {
-	start, end, err := findRange(pane, back)
-	if err != nil {
-		return "", err
-	}
-	text, err := tmux("capture-pane", "-p", "-J", "-t", pane, "-S", strconv.Itoa(start), "-E", strconv.Itoa(end))
-	if err != nil {
-		return "", err
-	}
-	return clean(text)
+type FormatOptions struct {
+	WithCommand bool
+	Markdown    bool
 }
 
-// Only copy mode can jump between prompt marks, so walk them there and leave again in one call.
-func findRange(pane string, back int) (int, int, error) {
-	position := []string{";", "display-message", "-p", "-t", pane, "#{copy_cursor_y} #{scroll_position}"}
-	jump := func(command ...string) []string {
-		return append([]string{";", "send-keys", "-X", "-t", pane}, command...)
+func Format(blocks []Block, options FormatOptions) (string, error) {
+	if len(blocks) == 0 {
+		return "", errNoMarks
 	}
-
-	args := []string{"copy-mode", "-t", pane}
-	args = append(args, position...)
-	for range back + 1 {
-		args = append(args, jump("previous-prompt")...)
+	withCommand := options.WithCommand || len(blocks) > 1
+	if !withCommand && blocks[0].Output == "" {
+		return "", errNoOutput
 	}
-	args = append(args, position...)
-	args = append(args, jump("previous-prompt")...)
-	args = append(args, position...)
-	args = append(args, jump("next-prompt")...)
-	args = append(args, jump("previous-prompt", "-o")...)
-	args = append(args, position...)
-	args = append(args, jump("cancel")...)
-
-	out, err := tmux(args...)
-	if err != nil {
-		return 0, 0, err
-	}
-	lines, err := parsePositions(out)
-	if err != nil {
-		return 0, 0, err
-	}
-	return outputRange(lines[0], lines[1], lines[2], lines[3])
-}
-
-// Lines are numbered like capture-pane does: 0 is the top visible line, history is negative.
-func parsePositions(out string) ([]int, error) {
-	var lines []int
-	for _, row := range strings.Split(strings.TrimSpace(out), "\n") {
-		var cursor, scroll int
-		if _, err := fmt.Sscan(row, &cursor, &scroll); err != nil {
-			return nil, fmt.Errorf("unexpected tmux reply %q", row)
+	parts := make([]string, 0, len(blocks))
+	for i := len(blocks) - 1; i >= 0; i-- {
+		part := blocks[i].Output
+		if withCommand {
+			part = strings.TrimRight("$ "+blocks[i].Command+"\n"+part, "\n")
 		}
-		lines = append(lines, cursor-scroll)
+		parts = append(parts, part)
 	}
-	if len(lines) != 4 {
-		return nil, fmt.Errorf("unexpected tmux reply %q", out)
+	text := strings.Join(parts, "\n\n")
+	if options.Markdown {
+		fence := "```"
+		for strings.Contains(text, fence) {
+			fence += "`"
+		}
+		text = fence + "\n" + text + "\n" + fence
 	}
-	return lines, nil
+	return text, nil
 }
 
-func outputRange(origin, endPrompt, previousPrompt, outputStart int) (int, int, error) {
-	if endPrompt == origin || previousPrompt == endPrompt {
-		return 0, 0, errNoMarks
-	}
-	// tmux skips past a command with no output and lands on an older one.
-	if outputStart <= previousPrompt || outputStart >= endPrompt {
-		return 0, 0, errNoOutput
-	}
-	return outputStart, endPrompt - 1, nil
+var secretPatterns = []struct {
+	pattern     *regexp.Regexp
+	replacement string
+}{
+	{regexp.MustCompile(`(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(-----END [A-Z ]*PRIVATE KEY-----|$)`), "[hidden private key]"},
+	{regexp.MustCompile(`\b(AKIA|ASIA)[0-9A-Z]{16}\b`), "[hidden]"},
+	{regexp.MustCompile(`\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|npm_[A-Za-z0-9]{30,}|xox[abprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,})`), "[hidden]"},
+	{regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`), "[hidden]"},
+	{regexp.MustCompile(`(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{12,}`), "${1}[hidden]"},
+	{regexp.MustCompile(`(://[^/\s:@]*:)[^/\s@]+@`), "${1}[hidden]@"},
+	{regexp.MustCompile(`(?i)([A-Za-z0-9_.-]*(password|passwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key)[A-Za-z0-9_.-]*["']?\s*[=:]\s*["']?)([^\s"',;\[]{4,})`), "${1}[hidden]"},
 }
 
-func clean(text string) (string, error) {
+func Redact(text string) (string, int) {
+	hidden := 0
+	for _, secret := range secretPatterns {
+		hidden += len(secret.pattern.FindAllStringIndex(text, -1))
+		text = secret.pattern.ReplaceAllString(text, secret.replacement)
+	}
+	return text, hidden
+}
+
+func clean(text string) string {
 	lines := strings.Split(text, "\n")
 	for i, line := range lines {
 		lines[i] = strings.TrimRight(line, " ")
 	}
 	output := strings.Trim(strings.Join(lines, "\n"), "\n")
 	if mark := strings.LastIndex(output, endOfLineMark); mark > strings.LastIndex(output, "\n") {
-		output = output[:mark]
+		output = strings.TrimRight(output[:mark], "\n")
 	}
-	if output == "" {
-		return "", errNoOutput
-	}
-	return output, nil
+	return output
 }
 
-func tmux(args ...string) (string, error) {
-	out, err := exec.Command("tmux", args...).Output()
-	if err != nil {
-		return "", fmt.Errorf("tmux failed: %w", err)
+func commandText(lines string) string {
+	if _, after, found := strings.Cut(lines, commandMark); found {
+		lines = after
 	}
-	return string(out), nil
+	lines, _, _ = strings.Cut(lines, commandMark)
+	return strings.TrimSpace(strings.ReplaceAll(lines, endOfLineMark, ""))
 }
