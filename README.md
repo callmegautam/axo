@@ -21,6 +21,9 @@ brew install callmegautam/tap/axo
 scoop bucket add callmegautam https://github.com/callmegautam/scoop-bucket
 scoop install axo
 
+# Fedora
+sudo dnf copr enable callmegautam/axo && sudo dnf install axo
+
 # Linux and macOS script
 curl -fsSL https://raw.githubusercontent.com/callmegautam/axo/main/install.sh | sh
 
